@@ -10,6 +10,12 @@ Start PostgreSQL/PostGIS and the API:
 docker compose up --build
 ```
 
+cd repo_path
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
 The API is available at `http://localhost:8000`; interactive OpenAPI docs are at `/docs`. The database initializes its schema on first startup. The local development database credentials are intentionally simple and must be replaced outside local development.
 Browser origins are restricted to the local Vite defaults. Set `CORS_ORIGINS` to a comma-separated allowlist when hosting the dispatcher UI elsewhere.
 

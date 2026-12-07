@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.schemas import PredictSegmentRequest, PredictSegmentResponse, SafeRouteResponse
 from app.services.database import load_road_segments, persist_predictions_with_risk_updates
 from app.services.prediction import load_model, predict_and_explain, predict_mock
-from app.services.routing import build_mock_route
+from app.services.routing import build_safe_route
 from app.services.osrm_updater import process_risk_updates
 
 
@@ -91,4 +91,4 @@ def safe_route(
     alpha: float = Query(default=1.0, ge=0),
     r_max: float = Query(default=0.75, gt=0, le=1),
 ) -> SafeRouteResponse:
-    return build_mock_route(origin, destination, alpha, r_max)
+    return build_safe_route(origin, destination, alpha, r_max)

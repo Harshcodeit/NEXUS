@@ -62,7 +62,7 @@ curl -X POST http://localhost:8000/predict-segment \
   -d '{"corridor_id":"assam-meghalaya","weather":{"rainfall_24h_mm":120,"rainfall_72h_mm":260,"soil_saturation":0.8}}'
 ```
 
-`GET /route/safe` accepts `origin` and `destination` as `latitude,longitude`, plus `alpha` and `r_max`. Its two mock route candidates demonstrate hard risk cutoffs and risk-weighted selection. The returned geometry is illustrative and must not be used for navigation.
+`GET /route/safe` accepts `origin` and `destination` as `latitude,longitude`, plus `alpha` and `r_max`. Configure `OSRM_BASE_URL` to point to a compatible OSRM server. The API requests OSRM route alternatives and ranks them using the latest risk records for nearby PostGIS road segments. OSRM alternatives are generated without risk weights, so this selects among returned alternatives rather than guaranteeing a globally safest route.
 
 ```bash
 curl 'http://localhost:8000/route/safe?origin=26.1445,91.7362&destination=25.5788,91.8933&alpha=1.5&r_max=0.75'
@@ -75,14 +75,14 @@ When prediction scores are persisted, changes of at least `OSRM_RISK_DELTA_THRES
 | Requirement | Status |
 | --- | --- |
 | PostgreSQL/PostGIS container and `road_segments`, `segment_risk_live` tables | Implemented, including demo road fixtures |
-| FastAPI model prediction and safe-route contracts | XGBoost/SHAP inference implemented; legacy weather and safe-route responses remain mock |
+| FastAPI model prediction and safe-route contracts | XGBoost/SHAP inference implemented; safe-route calls OSRM and ranks returned alternatives by stored segment risk |
 | Persist predictions and explanation JSON | Implemented for IDs already registered in `road_segments` |
 | GeoJSON segment import | Implemented at API startup, with `segmentId`, geometry, and source properties |
 | Trained XGBoost and TreeSHAP inference | Implemented using `xgb_landslide.json` and the model's ten declared features; caller supplies feature values |
 | North-East India PBF download and OSRM MLD deployment | Not implemented: no extract, edge mapping, OSRM container, or profile is present |
-| Risk-adjusted edge costs | Implemented as `t * (1 + alpha * risk)`; risk at or above `r_max` is assigned infinite cost |
+| Risk-adjusted edge costs | Alternatives are scored as `t * (1 + alpha * risk)`; candidates containing risk at or above `r_max` are excluded |
 | Risk-change detection and background update handoff | Implemented: triggers on configured risk delta or `r_max` crossing; actual edge mapping and graph customization remain external |
 | Dynamic OSRM edge weights and customization | Not implemented: requires a corridor PBF, populated directed edge mappings, a deployed OSRM graph, and a validated update command |
-| Real corridor benchmark metrics | Not available: current route geometry, risks, times, and avoided-edge counts are fixtures |
+| Real corridor benchmark metrics | Not available until an OSRM server is configured and benchmark routes are run |
 
-Do not use the mock route response for navigation or cite its values as benchmark results. Risk changes can be handed to an integration command, but are not yet sent to OSRM: there is no deployed OSRM graph or populated segment-to-edge mapping in this workspace. Stock OSRM MLD customization does not by itself provide arbitrary per-request `alpha` and `r_max`; establish and validate the update path before enabling live routing.
+The route endpoint calls OSRM when `OSRM_BASE_URL` is configured, but it only ranks alternatives returned by OSRM using the latest nearby stored risks; it does not globally optimize risk-weighted edge costs. Risk changes can be handed to an integration command, but are not yet applied to OSRM edge weights: there is no deployed graph or populated segment-to-edge mapping in this workspace. Route results are not benchmark metrics until tested against the deployed corridor service. Stock OSRM MLD customization does not by itself provide arbitrary per-request `alpha` and `r_max`.

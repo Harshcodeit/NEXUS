@@ -64,7 +64,41 @@ def test_prediction_contract_is_deterministic_except_id_and_timestamp() -> None:
     )
 
 
-def test_safe_route_respects_hard_risk_cutoff() -> None:
+def test_safe_route_calls_osrm_and_respects_hard_risk_cutoff(monkeypatch) -> None:
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "code": "Ok",
+                "routes": [
+                    {
+                        "distance": 1000,
+                        "duration": 100,
+                        "geometry": {"type": "LineString", "coordinates": [[91.7, 26.1], [91.8, 26.2]]},
+                    },
+                    {
+                        "distance": 1400,
+                        "duration": 160,
+                        "geometry": {"type": "LineString", "coordinates": [[91.7, 26.1], [91.8, 26.2]]},
+                    },
+                ],
+            }
+
+    monkeypatch.setenv("OSRM_BASE_URL", "http://osrm:5000")
+    osrm_calls = []
+
+    def fake_osrm_get(url, **kwargs):
+        osrm_calls.append((url, kwargs))
+        return Response()
+
+    monkeypatch.setattr(routing.httpx, "get", fake_osrm_get)
+    risk_responses = iter([
+        [{"segment_id": "SEG-BLOCKED", "risk_score": 0.82}],
+        [{"segment_id": "SEG-SAFE", "risk_score": 0.4}],
+    ])
+    monkeypatch.setattr(routing, "get_route_segment_risks", lambda geometry: next(risk_responses))
     response = client.get(
         "/route/safe",
         params={
@@ -77,13 +111,37 @@ def test_safe_route_respects_hard_risk_cutoff() -> None:
 
     assert response.status_code == 200
     route = response.json()
-    assert route["is_mock"] is True
-    assert route["route_id"] == "mock-safer"
-    assert route["max_segment_risk"] < 0.75
+    assert route["is_mock"] is False
+    assert route["provider"] == "osrm"
+    assert route["route_id"] == "osrm-2"
+    assert route["max_segment_risk"] == 0.4
     assert route["high_risk_segments_avoided"] == 1
+    assert osrm_calls[0][0] == "http://osrm:5000/route/v1/driving/91.7362,26.1445;91.8933,25.5788"
+    assert osrm_calls[0][1]["params"]["alternatives"] == "true"
 
 
-def test_safe_route_returns_not_found_when_no_candidate_meets_cutoff() -> None:
+def test_safe_route_returns_not_found_when_no_candidate_meets_cutoff(monkeypatch) -> None:
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "code": "Ok",
+                "routes": [{
+                    "distance": 1000,
+                    "duration": 100,
+                    "geometry": {"type": "LineString", "coordinates": [[91.7, 26.1], [91.8, 26.2]]},
+                }],
+            }
+
+    monkeypatch.setenv("OSRM_BASE_URL", "http://osrm:5000")
+    monkeypatch.setattr(routing.httpx, "get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(
+        routing,
+        "get_route_segment_risks",
+        lambda geometry: [{"segment_id": "SEG-BLOCKED", "risk_score": 0.82}],
+    )
     response = client.get(
         "/route/safe",
         params={
@@ -94,6 +152,36 @@ def test_safe_route_returns_not_found_when_no_candidate_meets_cutoff() -> None:
     )
 
     assert response.status_code == 404
+
+
+def test_safe_route_fails_closed_without_live_risk_coverage(monkeypatch) -> None:
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "code": "Ok",
+                "routes": [{
+                    "distance": 1000,
+                    "duration": 100,
+                    "geometry": {"type": "LineString", "coordinates": [[91.7, 26.1], [91.8, 26.2]]},
+                }],
+            }
+
+    monkeypatch.setenv("OSRM_BASE_URL", "http://osrm:5000")
+    monkeypatch.setattr(routing.httpx, "get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(routing, "get_route_segment_risks", lambda geometry: [])
+    response = client.get(
+        "/route/safe",
+        params={
+            "origin": "26.1445,91.7362",
+            "destination": "25.5788,91.8933",
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Live risk coverage is incomplete for OSRM alternatives"
 
 
 def test_prediction_rejects_out_of_range_weather() -> None:

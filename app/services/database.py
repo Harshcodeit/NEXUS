@@ -157,3 +157,36 @@ def persist_predictions_with_risk_updates(
                     }
                 )
     return stored, updates
+
+
+def get_route_segment_risks(geometry: dict[str, object]) -> list[dict[str, str | float | None]]:
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        return []
+
+    with psycopg.connect(database_url) as connection:
+        rows = connection.execute(
+            """
+            WITH route AS (
+                SELECT ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326)::geography AS geom
+            ), latest_risk AS (
+                SELECT DISTINCT ON (segment_id) segment_id, r_e
+                FROM segment_risk_live
+                ORDER BY segment_id, observed_at DESC
+            )
+            SELECT rs.segment_id, lr.r_e
+            FROM road_segments AS rs
+            LEFT JOIN latest_risk AS lr USING (segment_id)
+            CROSS JOIN route
+            WHERE ST_DWithin(rs.geom::geography, route.geom, 20)
+            """,
+            (json.dumps(geometry),),
+        ).fetchall()
+
+    return [
+        {
+            "segment_id": str(segment_id),
+            "risk_score": float(risk_score) if risk_score is not None else None,
+        }
+        for segment_id, risk_score in rows
+    ]

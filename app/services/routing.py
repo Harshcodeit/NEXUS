@@ -1,8 +1,11 @@
 import math
+import os
 
+import httpx
 from fastapi import HTTPException
 
 from app.schemas import RoutePoint, SafeRouteResponse
+from app.services.database import get_route_segment_risks
 
 
 def risk_adjusted_edge_cost(travel_time_s: float, risk_score: float, alpha: float, r_max: float = 0.75) -> float:
@@ -19,65 +22,87 @@ def _parse_point(value: str, parameter: str) -> RoutePoint:
         raise HTTPException(status_code=422, detail=f"{parameter} must be 'latitude,longitude'") from error
 
 
-def _haversine_m(origin: RoutePoint, destination: RoutePoint) -> float:
-    lat1, lat2 = math.radians(origin.lat), math.radians(destination.lat)
-    delta_lat = lat2 - lat1
-    delta_lon = math.radians(destination.lon - origin.lon)
-    value = math.sin(delta_lat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(delta_lon / 2) ** 2
-    return 6_371_000 * 2 * math.atan2(math.sqrt(value), math.sqrt(1 - value))
-
-
-def build_mock_route(origin_value: str, destination_value: str, alpha: float, r_max: float) -> SafeRouteResponse:
+def build_safe_route(origin_value: str, destination_value: str, alpha: float, r_max: float) -> SafeRouteResponse:
     origin = _parse_point(origin_value, "origin")
     destination = _parse_point(destination_value, "destination")
-    candidates = [
-        {
-            "route_id": "mock-direct",
-            "distance_factor": 1.18,
-            "duration_factor": 1.18,
-            "risks": [("NER-MOCK-101", 0.42), ("NER-MOCK-102", 0.71), ("NER-MOCK-103", 0.82)],
-            "offset": 0.0,
-        },
-        {
-            "route_id": "mock-safer",
-            "distance_factor": 1.43,
-            "duration_factor": 1.38,
-            "risks": [("NER-MOCK-201", 0.44), ("NER-MOCK-202", 0.56), ("NER-MOCK-203", 0.63)],
-            "offset": 0.025,
-        },
-    ]
-    viable = [candidate for candidate in candidates if all(risk < r_max for _, risk in candidate["risks"])]
-    if not viable:
-        raise HTTPException(status_code=404, detail="No route satisfies the requested maximum segment risk")
+    base_url = os.getenv("OSRM_BASE_URL", "").rstrip("/")
+    if not base_url:
+        raise HTTPException(status_code=503, detail="OSRM_BASE_URL is not configured")
 
-    straight_distance = _haversine_m(origin, destination)
-    for candidate in viable:
-        risks = [risk for _, risk in candidate["risks"]]
-        candidate["distance_m"] = max(1, round(straight_distance * candidate["distance_factor"]))
-        candidate["duration_s"] = max(1, round(candidate["distance_m"] / (35_000 / 3600) * candidate["duration_factor"]))
-        candidate["max_risk"] = max(risks)
-        candidate["mean_risk"] = sum(risks) / len(risks)
-        segment_time_s = candidate["duration_s"] / len(risks)
-        candidate["cost"] = sum(
-            risk_adjusted_edge_cost(segment_time_s, risk, alpha, r_max)
-            for risk in risks
+    coordinates = f"{origin.lon},{origin.lat};{destination.lon},{destination.lat}"
+    try:
+        response = httpx.get(
+            f"{base_url}/route/v1/driving/{coordinates}",
+            params={"overview": "full", "geometries": "geojson", "alternatives": "true"},
+            timeout=float(os.getenv("OSRM_TIMEOUT_S", "5")),
         )
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.TimeoutException as error:
+        raise HTTPException(status_code=504, detail="OSRM request timed out") from error
+    except httpx.RequestError as error:
+        raise HTTPException(status_code=502, detail="OSRM request failed") from error
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(status_code=502, detail="OSRM returned an HTTP error") from error
+
+    if payload.get("code") != "Ok":
+        status = 404 if payload.get("code") == "NoRoute" else 502
+        raise HTTPException(status_code=status, detail=payload.get("message", "OSRM could not find a route"))
+
+    candidates = []
+    all_candidates = []
+    for index, route in enumerate(payload.get("routes", []), start=1):
+        geometry = route.get("geometry") or {}
+        coordinates = geometry.get("coordinates", [])
+        if geometry.get("type") != "LineString" or len(coordinates) < 2:
+            continue
+        risks = get_route_segment_risks(geometry)
+        risk_scores = [float(item["risk_score"]) for item in risks if item["risk_score"] is not None]
+        has_unrated_segments = not risks or any(item["risk_score"] is None for item in risks)
+        max_risk = max(risk_scores, default=1.0)
+        duration_s = float(route["duration"])
+        per_segment_time = duration_s / max(len(risk_scores), 1)
+        cost = sum(
+            risk_adjusted_edge_cost(per_segment_time, risk, alpha, r_max)
+            for risk in risk_scores
+        ) if risk_scores and max_risk < r_max and not has_unrated_segments else duration_s
+        candidate = {
+            "route_id": f"osrm-{index}",
+            "route": route,
+            "geometry": geometry,
+            "risks": risks,
+            "max_risk": max_risk,
+            "has_unrated_segments": has_unrated_segments,
+            "cost": cost,
+        }
+        all_candidates.append(candidate)
+        if max_risk < r_max and not has_unrated_segments:
+            candidates.append(candidate)
+
+    viable = candidates
+    if not viable:
+        if any(candidate["has_unrated_segments"] for candidate in all_candidates):
+            raise HTTPException(status_code=503, detail="Live risk coverage is incomplete for OSRM alternatives")
+        raise HTTPException(status_code=404, detail="No OSRM alternative satisfies the requested maximum segment risk")
 
     selected = min(viable, key=lambda candidate: candidate["cost"])
-    midpoint = RoutePoint(
-        lat=(origin.lat + destination.lat) / 2 + selected["offset"],
-        lon=(origin.lon + destination.lon) / 2 + selected["offset"],
-    )
-    avoided = sum(risk >= r_max for _, risk in candidates[0]["risks"]) if selected["route_id"] != "mock-direct" else 0
+    avoided_segments = {
+        item["segment_id"]
+        for candidate in all_candidates
+        if candidate is not selected
+        for item in candidate["risks"]
+        if item["risk_score"] is not None and float(item["risk_score"]) >= r_max
+    }
+    route = selected["route"]
     return SafeRouteResponse(
         route_id=selected["route_id"],
-        provider="deterministic-mock",
-        is_mock=True,
-        distance_m=selected["distance_m"],
-        duration_s=selected["duration_s"],
+        provider="osrm",
+        is_mock=False,
+        distance_m=round(float(route["distance"])),
+        duration_s=round(float(route["duration"])),
         generalized_cost=round(selected["cost"], 2),
         max_segment_risk=selected["max_risk"],
-        high_risk_segments_avoided=avoided,
-        geometry=[origin, midpoint, destination],
-        segment_risks=[{"segment_id": segment_id, "risk_score": risk} for segment_id, risk in selected["risks"]],
+        high_risk_segments_avoided=len(avoided_segments),
+        geometry=[RoutePoint(lat=latitude, lon=longitude) for longitude, latitude in selected["geometry"]["coordinates"]],
+        segment_risks=selected["risks"],
     )
